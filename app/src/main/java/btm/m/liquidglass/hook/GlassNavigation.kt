@@ -63,6 +63,7 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.lerp as lerpColor
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathFillType
 import androidx.compose.ui.graphics.SolidColor
@@ -193,6 +194,45 @@ private class NativeViewMiuixBackdrop(
             sourceView.draw(canvas)
         } finally {
             canvas.restore()
+        }
+    }
+}
+
+private data class MonetBarPalette(
+    val container: Color,
+    val border: Color,
+    val indicator: Color,
+    val selectedContent: Color,
+    val unselectedContent: Color,
+    val primaryAccent: Color,
+)
+
+@Composable
+private fun rememberMonetBarPalette(isDarkTheme: Boolean): MonetBarPalette {
+    val context = LocalView.current.context
+    val configuration = LocalConfiguration.current
+    return remember(context, configuration, isDarkTheme) {
+        fun sysColor(resId: Int, fallbackArgb: Int): Color = Color(
+            runCatching { context.getColor(resId) }.getOrDefault(fallbackArgb)
+        )
+        if (isDarkTheme) {
+            MonetBarPalette(
+                container = sysColor(android.R.color.system_surface_container_high_dark, 0xFF2B2930.toInt()),
+                border = sysColor(android.R.color.system_outline_variant_dark, 0xFF49454F.toInt()).copy(alpha = 0.42f),
+                indicator = sysColor(android.R.color.system_secondary_container_dark, 0xFF4A4458.toInt()),
+                selectedContent = sysColor(android.R.color.system_on_secondary_container_dark, 0xFFE8DEF8.toInt()),
+                unselectedContent = sysColor(android.R.color.system_on_surface_variant_dark, 0xFFCAC4D0.toInt()),
+                primaryAccent = sysColor(android.R.color.system_primary_dark, 0xFFD0BCFF.toInt()),
+            )
+        } else {
+            MonetBarPalette(
+                container = sysColor(android.R.color.system_surface_container_high_light, 0xFFECE6F0.toInt()),
+                border = sysColor(android.R.color.system_outline_variant_light, 0xFFCAC4D0.toInt()).copy(alpha = 0.45f),
+                indicator = sysColor(android.R.color.system_secondary_container_light, 0xFFE8DEF8.toInt()),
+                selectedContent = sysColor(android.R.color.system_on_secondary_container_light, 0xFF1D192B.toInt()),
+                unselectedContent = sysColor(android.R.color.system_on_surface_variant_light, 0xFF49454F.toInt()),
+                primaryAccent = sysColor(android.R.color.system_primary_light, 0xFF6750A4.toInt()),
+            )
         }
     }
 }
@@ -361,7 +401,7 @@ internal fun CustomNavigation(
                 floatingShadow = floatingShadow,
                 softBackdropShadow = softBackdropShadow,
                 isDarkTheme = hostIsDarkTheme,
-                accentColorOverride = accentColorOverride,
+                accentColorOverride = accentColorOverride ?: if (opaqueFloatingBar) rememberMonetBarPalette(hostIsDarkTheme).primaryAccent else null,
                 heightScale = scale.heightFactor,
                 modifier = Modifier
                     .align(liquidBarAlignment)
@@ -438,7 +478,7 @@ internal fun CustomNavigation(
                 floatingShadow = floatingShadow,
                 softBackdropShadow = softBackdropShadow,
                 isDarkTheme = hostIsDarkTheme,
-                accentColorOverride = accentColorOverride,
+                accentColorOverride = accentColorOverride ?: if (opaqueFloatingBar) rememberMonetBarPalette(hostIsDarkTheme).primaryAccent else null,
                 heightScale = scale.heightFactor,
                 modifier = Modifier.weight(1f).height(64.dp * scale.heightFactor)
             ) {
@@ -1233,6 +1273,8 @@ private fun HyperNavigation(
                 } else {
                     Modifier
                 }
+                val dockedMonet = if (opaqueFloatingBar) rememberMonetBarPalette(isDarkTheme) else null
+                val effectiveDockedAccent = accentColorOverride ?: dockedMonet?.primaryAccent
                 NavigationBar(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
@@ -1246,7 +1288,7 @@ private fun HyperNavigation(
                             spotShadowColor = Color.Transparent
                         }
                         .then(standardBarMaterial),
-                    color = if (useAdvancedMaterial) Color.Transparent else MiuixTheme.colorScheme.surface,
+                    color = dockedMonet?.container ?: if (useAdvancedMaterial) Color.Transparent else MiuixTheme.colorScheme.surface,
                     showDivider = false,
                     defaultWindowInsetsPadding = applyNavigationBarInsets,
                     mode = if (showLabels) {
@@ -1263,7 +1305,7 @@ private fun HyperNavigation(
                                 label = tab.label,
                                 modifier = Modifier.weight(1f),
                                 textOnly = true,
-                                selectedColor = accentColorOverride,
+                                selectedColor = effectiveDockedAccent,
                                 icon = {}
                             )
                         } else if (tabIconContent != null) {
@@ -1272,7 +1314,7 @@ private fun HyperNavigation(
                                 onClick = { view.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK); tab.onClick() },
                                 label = if (showLabels && !tab.iconOnly) tab.label else "",
                                 modifier = Modifier.weight(1f),
-                                selectedColor = accentColorOverride,
+                                selectedColor = effectiveDockedAccent,
                                 icon = { color ->
                                     if (showIcons || tab.iconOnly) {
                                         Box {
@@ -1282,12 +1324,12 @@ private fun HyperNavigation(
                                     }
                                 }
                             )
-                        } else if (accentColorOverride != null) {
+                        } else if (effectiveDockedAccent != null) {
                             FontNavigationItem(
                                 selected = selectedIndex.intValue == index,
                                 onClick = { view.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK); tab.onClick() },
                                 label = if (showLabels && !tab.iconOnly) tab.label else "",
-                                modifier = Modifier.weight(1f), selectedColor = accentColorOverride,
+                                modifier = Modifier.weight(1f), selectedColor = effectiveDockedAccent,
                                 icon = { color ->
                                     if (showIcons || tab.iconOnly) Image(
                                         imageVector = tab.icon ?: tabImageVector?.invoke(index) ?: hyperIcon(tab.label),
@@ -1485,8 +1527,11 @@ private fun HyperFloatingNavigationBar(
     LaunchedEffect(dragAnimation, selectedIndex.intValue) {
         if (!dragAnimation.isDragging) dragAnimation.animateToValue(selectedIndex.intValue.coerceIn(0, tabCount - 1).toFloat())
     }
-    val contentColor = if (isDarkTheme) Color.White else Color.Black
-    val selectedContentColor = accentColorOverride ?: if (colorOs) Color.Black else if (harmonyFloating) Color(0xFF0088FF) else contentColor
+    val monetPalette = if (opaqueFloatingBar) rememberMonetBarPalette(isDarkTheme) else null
+    val contentColor = monetPalette?.unselectedContent ?: if (isDarkTheme) Color.White else Color.Black
+    val selectedContentColor = accentColorOverride
+        ?: monetPalette?.selectedContent
+        ?: if (colorOs) Color.Black else if (harmonyFloating) Color(0xFF0088FF) else contentColor
     val pressedIndex by remember(dragAnimation, tabCount) {
         derivedStateOf {
             if (dragAnimation.pressProgress > 0.001f) {
@@ -1494,7 +1539,7 @@ private fun HyperFloatingNavigationBar(
             } else -1
         }
     }
-    val selectedSurface = if (isDarkTheme) {
+    val selectedSurface = monetPalette?.indicator ?: if (isDarkTheme) {
         Color.White.copy(alpha = 0.18f)
     } else {
         Color.Black.copy(alpha = 0.08f)
@@ -1565,7 +1610,12 @@ private fun HyperFloatingNavigationBar(
                     )
                 )
                 .then(
-                    if (opaqueFloatingBar) {
+                    if (opaqueFloatingBar && monetPalette != null) {
+                        Modifier
+                            .clip(capsule)
+                            .background(monetPalette.container)
+                            .border(0.8.dp, monetPalette.border, capsule)
+                    } else if (opaqueFloatingBar) {
                         Modifier.clip(capsule).background(if (isDarkTheme) Color(0xFF242424) else Color.White)
                     } else if (advancedMaterial) {
                         Modifier.drawBackdrop(
@@ -1631,7 +1681,13 @@ private fun HyperFloatingNavigationBar(
                         scaleY = dragAnimation.scaleY
                     }
                     .clip(capsule)
-                    .background(selectedSurface.copy(alpha = (selectedSurface.alpha * material.selectionOpacity / 100f).coerceIn(0f, 1f)))
+                    .background(
+                        if (opaqueFloatingBar && monetPalette != null) {
+                            selectedSurface
+                        } else {
+                            selectedSurface.copy(alpha = (selectedSurface.alpha * material.selectionOpacity / 100f).coerceIn(0f, 1f))
+                        }
+                    )
             )
             Row(
                 Modifier.fillMaxSize(),
@@ -1639,7 +1695,10 @@ private fun HyperFloatingNavigationBar(
             ) {
                 tabs.forEachIndexed { index, tab ->
                     val pressedProgress = if (pressedIndex == index) dragAnimation.pressProgress else 0f
-                    val color = if (opaqueFloatingBar) {
+                    val color = if (opaqueFloatingBar && monetPalette != null) {
+                        val indicatorFraction = (1f - abs(dragAnimation.value - index.toFloat())).coerceIn(0f, 1f)
+                        lerpColor(contentColor, selectedContentColor, maxOf(indicatorFraction, pressedProgress))
+                    } else if (opaqueFloatingBar) {
                         if (index == selectedIndex.intValue || pressedProgress > 0f) selectedContentColor else contentColor.copy(alpha = 0.55f)
                     } else if (harmonyFloating) {
                         if (index == selectedIndex.intValue || pressedProgress > 0f) selectedContentColor else contentColor.copy(alpha = 0.58f)

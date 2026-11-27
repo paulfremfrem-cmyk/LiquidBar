@@ -805,11 +805,18 @@ internal object GmailNavigation {
         }
 
         val isDark = (activity.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+        val grabberTint = runCatching {
+            val base = activity.getColor(
+                if (isDark) android.R.color.system_on_surface_variant_dark
+                else android.R.color.system_on_surface_variant_light
+            )
+            (base and 0x00FFFFFF) or (if (isDark) 0x66000000 else 0x52000000)
+        }.getOrDefault(if (isDark) 0x5CFFFFFF else 0x45000000)
         val grabberView = View(activity).apply {
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 this.cornerRadius = 2.5f * density
-                setColor(if (isDark) 0x5CFFFFFF else 0x45000000)
+                setColor(grabberTint)
             }
             elevation = 24f * density
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
@@ -819,7 +826,12 @@ internal object GmailNavigation {
         // its own clean row ABOVE Gmail's Compose toolbar icons!
         val sheetTopOffset = sb + (14f * density).toInt()
         val extraHeaderPadding = (28f * density).toInt()
-        val sheetBgColor = if (isDark) 0xFF1B1B1D.toInt() else Color.WHITE
+        val sheetBgColor = runCatching {
+            activity.getColor(
+                if (isDark) android.R.color.system_surface_dark
+                else android.R.color.system_surface_light
+            )
+        }.getOrDefault(if (isDark) 0xFF1B1B1D.toInt() else Color.WHITE)
         val sheetTarget: View = content
         sheetTarget.setBackgroundColor(sheetBgColor)
         content.setPadding(
@@ -993,7 +1005,12 @@ internal object GmailNavigation {
             }
 
             val isDark = (activity.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
-            val topColor = if (isDark) 0xFF1D1910.toInt() else 0xFFFFFFFF.toInt()
+            val topColor = runCatching {
+                activity.getColor(
+                    if (isDark) android.R.color.system_surface_dark
+                    else android.R.color.system_surface_light
+                )
+            }.getOrDefault(if (isDark) 0xFF1D1910.toInt() else 0xFFFFFFFF.toInt())
 
             if (activity.window.statusBarColor != topColor) {
                 activity.window.statusBarColor = topColor
