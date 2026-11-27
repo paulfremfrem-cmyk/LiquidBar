@@ -1821,7 +1821,7 @@ object AppBottomNavHooks {
                                 material = navigationMaterial,
                                 dimensionScale = navigationScale,
                                 cornerSettings = navigationCorners,
-                                opaqueFloatingBar = config.isGmail,
+                                opaqueFloatingBar = config === playStore || config.isGmail,
                                 tabImageVector = when {
                                     config === appleMusic -> ::appleMusicTabIcon
                                     config === playStore -> ::playStoreTabIcon
