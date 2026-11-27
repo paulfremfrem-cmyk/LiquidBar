@@ -81,7 +81,7 @@ internal object GmailNavigation {
     )
 
     private val composeSheets = Collections.synchronizedMap(WeakHashMap<Activity, ComposeSheetState>())
-    private val iosSheetInterpolator = PathInterpolator(0.32f, 0.72f, 0f, 1f)
+    private val iosSheetInterpolator = PathInterpolator(0.22f, 1f, 0.36f, 1f)
 
     private fun descendants(root: View): Sequence<View> = sequence {
         if (root is ViewGroup) {
@@ -192,6 +192,10 @@ internal object GmailNavigation {
                     val act = chain.thisObject as? Activity
                     if (isComposeActivity(act) && act != null) {
                         applyZeroWindowTransition(act)
+                        runCatching {
+                            act.window.setWindowAnimations(0)
+                            act.window.setBackgroundDrawableResource(android.R.color.black)
+                        }
                     }
                     val result = chain.proceed()
                     if (isComposeActivity(act) && act != null) {
@@ -214,10 +218,34 @@ internal object GmailNavigation {
                     result
                 }
 
+            // Hook back press on ComposeActivityGmail so system back triggers our smooth slide-down
+            val onBackTargets = linkedSetOf<java.lang.reflect.Method>()
+            runCatching { onBackTargets.add(Activity::class.java.getDeclaredMethod("onBackPressed").apply { isAccessible = true }) }
+            runCatching {
+                val composeCls = Class.forName(REAL_COMPOSE_ACTIVITY, false, loader)
+                onBackTargets.add(composeCls.getDeclaredMethod("onBackPressed").apply { isAccessible = true })
+            }
+            onBackTargets.forEach { backMethod ->
+                module.hook(backMethod)
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept { chain ->
+                        val act = chain.thisObject as? Activity
+                        val state = if (act != null && isComposeActivity(act)) composeSheets[act] else null
+                        if (act != null && state != null && !state.allowRealFinish) {
+                            if (!state.isDismissing) animateDismissComposeSheet(act, state)
+                            return@intercept null
+                        }
+                        chain.proceed()
+                    }
+            }
+
             // Hook finish() on both Activity and ComposeActivityGmail (which overrides finish() as final)
             val finishTargets = linkedSetOf<java.lang.reflect.Method>()
             runCatching {
                 finishTargets.add(Activity::class.java.getDeclaredMethod("finish").apply { isAccessible = true })
+            }
+            runCatching {
+                finishTargets.add(Activity::class.java.getDeclaredMethod("finishAfterTransition").apply { isAccessible = true })
             }
             runCatching {
                 val composeCls = Class.forName(REAL_COMPOSE_ACTIVITY, false, loader)
@@ -330,14 +358,18 @@ internal object GmailNavigation {
             elevation = 24f * density
         }
 
+        val sb = statusBarHeight(activity)
+        val sheetTopOffset = sb + (18f * density).toInt()
+        val sheetBgColor = if (isDark) 0xFF1B1B1D.toInt() else Color.WHITE
         val sheetTarget: View = content
+        sheetTarget.setBackgroundColor(sheetBgColor)
+        content.setPadding(content.paddingLeft, content.paddingTop + (18f * density).toInt(), content.paddingRight, content.paddingBottom)
         sheetTarget.outlineProvider = object : ViewOutlineProvider() {
             override fun getOutline(view: View, outline: Outline) {
                 if (view.width > 0 && view.height > 0) {
-                    val topClip = (statusBarHeight(activity) + (10f * density).toInt()).coerceAtMost(view.height / 4)
                     outline.setRoundRect(
                         0,
-                        topClip,
+                        sheetTopOffset.coerceAtMost(view.height / 4),
                         view.width,
                         view.height + cornerRadius.toInt(),
                         cornerRadius
@@ -350,11 +382,10 @@ internal object GmailNavigation {
 
         content.post {
             if (!activity.isDestroyed && grabberView.parent == null) {
-                val sb = statusBarHeight(activity)
                 content.addView(
                     grabberView,
                     FrameLayout.LayoutParams((38f * density).toInt(), (4.5f * density).toInt(), Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
-                        topMargin = sb + (15f * density).toInt()
+                        topMargin = (7f * density).toInt()
                     }
                 )
             }
@@ -374,10 +405,10 @@ internal object GmailNavigation {
         // Animate entrance from bottom -> 0f with iOS sheet curve
         sheetTarget.translationY = screenHeight.toFloat()
         backdropImage.pivotX = metrics.widthPixels / 2f
-        backdropImage.pivotY = statusBarHeight(activity) * 0.45f
+        backdropImage.pivotY = sb * 0.5f
 
         val enterAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = 380L
+            duration = 340L
             interpolator = iosSheetInterpolator
             addUpdateListener { anim ->
                 val p = anim.animatedValue as Float
@@ -392,11 +423,11 @@ internal object GmailNavigation {
     private fun applySheetProgress(state: ComposeSheetState, progress: Float, density: Float) {
         val p = progress.coerceIn(0f, 1f)
         state.sheetTarget.translationY = (1f - p) * state.screenHeight
-        val scale = 1f - 0.08f * p
+        val scale = 1f - 0.085f * p
         state.backdropImage.scaleX = scale
         state.backdropImage.scaleY = scale
-        state.backdropImage.translationY = (28f * density) * p
-        state.scrimView.alpha = 0.34f * p
+        state.backdropImage.translationY = (6f * density) * p
+        state.scrimView.alpha = 0.42f * p
     }
 
     private fun installSheetPullDownGesture(
