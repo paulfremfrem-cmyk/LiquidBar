@@ -354,9 +354,8 @@ internal class OthersHooks(
             return
         }
         runCatching {
-            val prefs = module.getRemotePreferences(REMOTE_PREFERENCE_GROUP)
+            val prefs = runCatching { module.getRemotePreferences(REMOTE_PREFERENCE_GROUP) }.getOrNull()
             val moduleEnabled = ScopedSettings.getBoolean(prefs, packageName, ScopedSettings.KEY_MODULE_ENABLED, true)
-            val appEnabled = ScopedSettings.getBoolean(prefs, packageName, ScopedSettings.KEY_ENABLED, true)
             if (!moduleEnabled) return
             if (packageName == "com.tencent.mm") {
                 // Avatar tuning is independent from the optional custom bottom bar.
@@ -400,11 +399,11 @@ internal class OthersHooks(
                 "com.tencent.mobileqq" -> AppBottomNavHooks.installQQ(module, param.defaultClassLoader, blur, label, style, advanced, color, accent, showBadges)
                 "com.reddit.frontpage" -> AppBottomNavHooks.installReddit(module, param.defaultClassLoader, blur, label, style, advanced, color, accent)
                 "cmb.pb" -> AppBottomNavHooks.installCmbBank(module, blur, label, style, advanced, color, accent)
-                                "com.whatsapp" -> {
+                "com.whatsapp" -> {
                     AppBottomNavHooks.installWhatsApp(module, param.defaultClassLoader, blur, label, style, advanced, color, accent, showBadges)
                 }
                 "com.android.vending" -> {
-                    AppBottomNavHooks.installPlayStore(module, param.defaultClassLoader, blur, label, style, advanced, color, accent, showBadges)
+                    AppBottomNavHooks.installPlayStore(module, param.defaultClassLoader, blur, label, style, advanced, color, accent, showBadges, param.applicationInfo?.sourceDir)
                 }
                 "com.google.android.gm" -> {
                     AppBottomNavHooks.installGmail(module, param.defaultClassLoader, blur, label, style, advanced, color, accent, showBadges)

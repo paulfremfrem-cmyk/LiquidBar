@@ -156,29 +156,35 @@ object ImmersiveNavigationHooks {
                         contentInsetsLogWritten = true
                         btm.m.os4.systemuihook.HookModuleLogger.log(module, Log.INFO, TAG, "Navigation insets removed from host content")
                     }
-                    chain.proceed(arrayOf(withoutNavigationInsets(insets)))
+                    chain.proceed(arrayOf(withoutNavigationInsets(insets, view)))
                 }
             }
     }
 
     @Suppress("DEPRECATION")
-    private fun withoutNavigationInsets(source: WindowInsets): WindowInsets {
+    private fun withoutNavigationInsets(source: WindowInsets, view: View): WindowInsets {
+        val reservedBottomPx = if (view.context.packageName == "com.android.vending") {
+            (88f * view.resources.displayMetrics.density).toInt()
+        } else {
+            0
+        }
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
             val bottomInset = source.systemWindowInsetBottom
                 .takeIf { it > source.stableInsetBottom }
-                ?: 0
+                ?: reservedBottomPx
             return source.replaceSystemWindowInsets(
                 source.systemWindowInsetLeft,
                 source.systemWindowInsetTop,
                 source.systemWindowInsetRight,
-                bottomInset
+                maxOf(bottomInset, reservedBottomPx)
             )
         }
-        val legacyBottomInset = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        val imeBottom = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             source.getInsets(WindowInsets.Type.ime()).bottom
         } else {
             source.systemWindowInsetBottom.takeIf { it > source.stableInsetBottom } ?: 0
         }
+        val legacyBottomInset = maxOf(imeBottom, reservedBottomPx)
         val builder = WindowInsets.Builder(source)
             .setSystemWindowInsets(
                 Insets.of(
@@ -193,13 +199,14 @@ object ImmersiveNavigationHooks {
                     source.stableInsetLeft,
                     source.stableInsetTop,
                     source.stableInsetRight,
-                    0
+                    reservedBottomPx
                 )
             )
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val navInset = if (reservedBottomPx > 0) Insets.of(0, 0, 0, reservedBottomPx) else Insets.NONE
             builder
-                .setInsets(WindowInsets.Type.navigationBars(), Insets.NONE)
-                .setInsetsIgnoringVisibility(WindowInsets.Type.navigationBars(), Insets.NONE)
+                .setInsets(WindowInsets.Type.navigationBars(), navInset)
+                .setInsetsIgnoringVisibility(WindowInsets.Type.navigationBars(), navInset)
         }
         return builder.build()
     }

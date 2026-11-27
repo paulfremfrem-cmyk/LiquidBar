@@ -1026,6 +1026,7 @@ class HyperSystemUiModule : XposedModule() {
     override fun onPackageLoaded(param: PackageLoadedParam) {
         val targetApps = setOf("com.whatsapp", "com.android.vending", "com.google.android.gm")
         if (param.packageName in targetApps) {
+            runCatching { HookModuleSafety.enter(this, param.packageName) }
             try {
                 othersHooks.installAppNavigation(param)
             } catch (error: Throwable) {

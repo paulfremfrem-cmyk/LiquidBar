@@ -749,6 +749,88 @@ object AppBottomNavHooks {
         install(module, loader, meituanTakeout, blurRadius, labelMode, navigationStyle, advancedMaterial, colorMode, accentColor)
     }
 
+    private val whatsappFabNames = setOf(
+        "fab",
+        "extended_mini_fab",
+        "extended_fab",
+        "fab_second",
+        "fab_third",
+        "extended_fab_second",
+        "new_chat_fab"
+    )
+    @Volatile
+    private var whatsappFabHooksInstalled = false
+    private val whatsappKnownFabIds = java.util.Collections.synchronizedSet(HashSet<Int>())
+    private val whatsappNonFabIds = java.util.Collections.synchronizedSet(HashSet<Int>())
+
+    private fun isWhatsAppFabView(view: View): Boolean {
+        val id = view.id
+        if (id == View.NO_ID) return false
+        if (whatsappKnownFabIds.contains(id)) return true
+        if (whatsappNonFabIds.contains(id)) return false
+        val name = runCatching { view.resources.getResourceEntryName(id) }.getOrNull()
+        return if (name != null && name in whatsappFabNames) {
+            whatsappKnownFabIds.add(id)
+            true
+        } else {
+            if (name != null) whatsappNonFabIds.add(id)
+            false
+        }
+    }
+
+    private fun installWhatsAppFabHooks(module: XposedModule) {
+        if (whatsappFabHooksInstalled) return
+        synchronized(whatsappFabNames) {
+            if (whatsappFabHooksInstalled) return
+            whatsappFabHooksInstalled = true
+
+            runCatching {
+                val inflateMethod = android.view.ViewStub::class.java.getDeclaredMethod("inflate").apply { isAccessible = true }
+                module.hook(inflateMethod)
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept { chain ->
+                        val result = chain.proceed()
+                        val inflated = result as? View
+                        if (inflated != null && inflated.context.packageName == WhatsAppNavigation.PACKAGE) {
+                            val fabOffset = -(84f * inflated.resources.displayMetrics.density)
+                            fun applyRecursively(v: View) {
+                                if (isWhatsAppFabView(v)) {
+                                    v.translationY = fabOffset
+                                }
+                                if (v is ViewGroup) {
+                                    for (i in 0 until v.childCount) applyRecursively(v.getChildAt(i))
+                                }
+                            }
+                            applyRecursively(inflated)
+                        }
+                        result
+                    }
+            }
+
+            runCatching {
+                val setTransY = View::class.java.getDeclaredMethod("setTranslationY", Float::class.javaPrimitiveType!!).apply {
+                    isAccessible = true
+                }
+                module.hook(setTransY)
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept { chain ->
+                        val view = chain.thisObject as? View
+                        if (view != null && view.id != View.NO_ID &&
+                            view.context.packageName == WhatsAppNavigation.PACKAGE &&
+                            isWhatsAppFabView(view)
+                        ) {
+                            val fabOffset = -(84f * view.resources.displayMetrics.density)
+                            val requested = (chain.getArg(0) as? Float) ?: 0f
+                            if (requested in (fabOffset + 1f)..1f) {
+                                return@intercept chain.proceed(arrayOf<Any>(fabOffset))
+                            }
+                        }
+                        chain.proceed()
+                    }
+            }
+        }
+    }
+
     @JvmStatic
     @Throws(ReflectiveOperationException::class)
     fun installWhatsApp(
@@ -763,6 +845,7 @@ object AppBottomNavHooks {
         showBadges: Boolean = true
     ) {
         ImmersiveNavigationHooks.install(module)
+        installWhatsAppFabHooks(module)
         install(module, loader, whatsapp, blurRadius, labelMode, navigationStyle, advancedMaterial, colorMode, accentColor, showBadges = showBadges)
     }
 
@@ -872,9 +955,10 @@ object AppBottomNavHooks {
         advancedMaterial: Boolean,
         colorMode: String,
         accentColor: Int = 0,
-        showBadges: Boolean = true
+        showBadges: Boolean = true,
+        sourceDir: String? = null
     ) {
-        PlayStoreNavigation.install(module, loader)
+        PlayStoreNavigation.install(module, loader, sourceDir)
         ImmersiveNavigationHooks.install(module)
         install(module, loader, playStore, blurRadius, labelMode, navigationStyle, advancedMaterial, colorMode, accentColor, showBadges = showBadges)
     }
@@ -893,6 +977,7 @@ object AppBottomNavHooks {
         showBadges: Boolean = true
     ) {
         ImmersiveNavigationHooks.install(module)
+        GmailNavigation.installComposeSheetHooks(module, loader)
         install(module, loader, gmail, blurRadius, labelMode, navigationStyle, advancedMaterial, colorMode, accentColor, showBadges = showBadges)
         install(module, loader, gmailMeet, blurRadius, labelMode, navigationStyle, advancedMaterial, colorMode, accentColor, showBadges = showBadges)
     }
@@ -1037,7 +1122,7 @@ object AppBottomNavHooks {
                         } catch (_: Throwable) {}
                     }
                     if (activity != null && config === playStore) {
-                        PlayStoreNavigation.install(module, activity.classLoader)
+                        PlayStoreNavigation.install(module, activity.classLoader, activity.applicationInfo?.sourceDir)
                     }
                     if (activity != null && config.isGmail) {
                         GmailNavigation.bindActivity(activity)
@@ -1212,8 +1297,11 @@ object AppBottomNavHooks {
         private val visibleTabs: Set<String>?,
         private val showBadges: Boolean = false
     ) {
+        private val safeRemotePrefs = runCatching {
+            module.getRemotePreferences(btm.m.os4.systemuihook.REMOTE_PREFERENCE_GROUP)
+        }.getOrNull()
         private val verticalOffsetDp = NavigationOffsetSettings.effectiveOffset(
-            module.getRemotePreferences(btm.m.os4.systemuihook.REMOTE_PREFERENCE_GROUP), config.packageName,
+            safeRemotePrefs, config.packageName,
         )
         private val selectedIndex = mutableIntStateOf(if (config === gmailMeet || activity.javaClass.name.contains("HomeActivity")) 2 else 0)
         private val isMeituan = config === meituan || config === meituanTakeout
@@ -1255,24 +1343,22 @@ object AppBottomNavHooks {
         private var lastXiaohongshuHierarchySearchAt = 0L
         private val xiaohongshuIcons = if (config === xiaohongshu) XiaohongshuNavIcons(activity) else null
         private val navigationMaterial = btm.m.liquidglass.NavigationMaterialSettings.effective(
-            module.getRemotePreferences(btm.m.os4.systemuihook.REMOTE_PREFERENCE_GROUP),
+            safeRemotePrefs,
             NavigationStyle.fromPreference(navigationStyle), config.packageName)
         private val navigationScale = NavigationScaleSettings.effective(
-            module.getRemotePreferences(btm.m.os4.systemuihook.REMOTE_PREFERENCE_GROUP),
+            safeRemotePrefs,
             config.packageName, NavigationStyle.fromPreference(navigationStyle))
         private val navigationCorners = NavigationCornerSettings.effective(
-            module.getRemotePreferences(btm.m.os4.systemuihook.REMOTE_PREFERENCE_GROUP),
+            safeRemotePrefs,
             config.packageName, NavigationStyle.fromPreference(navigationStyle))
         private val hyperFloatingAccentEnabled = btm.m.liquidglass.HyperFloatingAccentSettings.isEnabled(
-            module.getRemotePreferences(btm.m.os4.systemuihook.REMOTE_PREFERENCE_GROUP), config.packageName)
+            safeRemotePrefs, config.packageName)
         private val hyperDockedGlassEnabled = btm.m.liquidglass.HyperDockedNavigationSettings.glassEnabled(
-            module.getRemotePreferences(btm.m.os4.systemuihook.REMOTE_PREFERENCE_GROUP))
+            safeRemotePrefs)
         private val hyperDockedAccentEnabled = btm.m.liquidglass.HyperDockedNavigationSettings.accentEnabled(
-            module.getRemotePreferences(btm.m.os4.systemuihook.REMOTE_PREFERENCE_GROUP), config.packageName)
-        private val xiaohongshuPublish = if (config === xiaohongshu) XiaohongshuPublishSettings.load(
-            module.getRemotePreferences(btm.m.os4.systemuihook.REMOTE_PREFERENCE_GROUP)) else null
-        private val redditCreate = if (config === reddit) RedditCreateSettings.load(
-            module.getRemotePreferences(btm.m.os4.systemuihook.REMOTE_PREFERENCE_GROUP)) else null
+            safeRemotePrefs, config.packageName)
+        private val xiaohongshuPublish = if (config === xiaohongshu) safeRemotePrefs?.let { XiaohongshuPublishSettings.load(it) } else null
+        private val redditCreate = if (config === reddit) safeRemotePrefs?.let { RedditCreateSettings.load(it) } else null
         private var redditVisibilityFraction = 1f
         private var redditActionPosition = -1
         private var detectedTabs = emptyList<DetectedTab>()
@@ -1567,6 +1653,9 @@ object AppBottomNavHooks {
                 }.takeIf { it >= 0 } ?: 0
                 releaseOriginalBarSpace()
                 hideOriginalBar()
+                if (config === whatsapp) {
+                    offsetWhatsAppFabs(content)
+                }
                 configureSystemNavigationBar()
 
                 val owner = InjectedLifecycleOwner.create(activity)
@@ -1601,7 +1690,19 @@ object AppBottomNavHooks {
                     translationY = -verticalOffsetDp * activity.resources.displayMetrics.density
                     owner.attachTo(this)
                     setBackgroundColor(android.graphics.Color.TRANSPARENT)
-                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+                    androidx.core.view.ViewCompat.setAccessibilityDelegate(this, null)
+                    accessibilityDelegate = null
+                    setOnHierarchyChangeListener(object : ViewGroup.OnHierarchyChangeListener {
+                        override fun onChildViewAdded(parent: View?, child: View?) {
+                            if (child != null) {
+                                child.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+                                androidx.core.view.ViewCompat.setAccessibilityDelegate(child, null)
+                                child.accessibilityDelegate = null
+                            }
+                        }
+                        override fun onChildViewRemoved(parent: View?, child: View?) = Unit
+                    })
                     setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnDetachedFromWindow)
                     setContent {
                         val currentNavigationTabs = navigationTabs
@@ -2455,7 +2556,29 @@ object AppBottomNavHooks {
                 activity.window.decorView.postDelayed(::syncHostState, 120L)
                 return
             }
-            if (config === tencentMeeting || config === cmbBank || config === wechat || config === whatsapp || config === qq ||
+            if (config === whatsapp) {
+                val content = activity.findViewById<ViewGroup>(android.R.id.content) ?: return
+                val index = navigationTabs.indexOfFirst { it.identity == tab.identity }.takeIf { it >= 0 } ?: 0
+                val liveBar = WhatsAppNavigation.detect(content, allowBootstrap = false)
+                val targetItem = liveBar?.items?.getOrNull(index)
+                if (targetItem != null) {
+                    hideOriginalBar()
+                    if (!targetItem.clickTarget.callOnClick()) targetItem.clickTarget.performClick()
+                    offsetWhatsAppFabs(content)
+                    content.postDelayed(::syncHostState, 80L)
+                } else {
+                    content.postDelayed({
+                        val retryBar = WhatsAppNavigation.detect(content, allowBootstrap = false)
+                        retryBar?.items?.getOrNull(index)?.let { item ->
+                            if (!item.clickTarget.callOnClick()) item.clickTarget.performClick()
+                            offsetWhatsAppFabs(content)
+                            syncHostState()
+                        }
+                    }, 80L)
+                }
+                return
+            }
+            if (config === tencentMeeting || config === cmbBank || config === wechat || config === qq ||
                 config.packageName == PinduoduoNavigation.PACKAGE ||
                 config.packageName == InstagramNavigation.PACKAGE || config === pinterest
             ) {
@@ -3061,13 +3184,10 @@ object AppBottomNavHooks {
         private fun offsetWhatsAppFabs(content: ViewGroup) {
             val density = content.resources.displayMetrics.density
             val fabOffset = -(84f * density)
-            val fab = findResourceView(content, "fab")
-            if (fab != null && fab.translationY != fabOffset) {
-                fab.translationY = fabOffset
-            }
-            val miniFab = findResourceView(content, "extended_mini_fab")
-            if (miniFab != null && miniFab.translationY != fabOffset) {
-                miniFab.translationY = fabOffset
+            descendants(content).forEach { view ->
+                if (isWhatsAppFabView(view) && view.translationY != fabOffset) {
+                    view.translationY = fabOffset
+                }
             }
         }
 
