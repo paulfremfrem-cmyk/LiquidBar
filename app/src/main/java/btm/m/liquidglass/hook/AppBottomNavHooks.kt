@@ -1519,7 +1519,13 @@ object AppBottomNavHooks {
             }
             if (config.isGmail) {
                 GmailNavigation.bindActivity(activity)
-                val sel = if (activity.javaClass.name.contains("HomeActivity")) 2 else 0
+                GmailNavigation.setComposeStateListener {
+                    activity.window?.decorView?.post {
+                        val sel = GmailNavigation.desiredTabIndex(activity)
+                        if (selectedIndex.intValue != sel) selectedIndex.intValue = sel
+                    }
+                }
+                val sel = GmailNavigation.desiredTabIndex(activity)
                 if (selectedIndex.intValue != sel) selectedIndex.intValue = sel
             }
             attempts = 0
@@ -2528,10 +2534,6 @@ object AppBottomNavHooks {
             if (config.isGmail) {
                 GmailNavigation.bindActivity(activity)
                 val index = navigationTabs.indexOfFirst { it.identity == tab.identity }.takeIf { it >= 0 } ?: 0
-                if (index == 1) {
-                    GmailNavigation.click(1, activity)
-                    return
-                }
                 selectedIndex.intValue = index
                 GmailNavigation.click(index, activity)
                 return
@@ -4925,7 +4927,7 @@ object AppBottomNavHooks {
             if (config.isGmail) {
                 val isMeet = config === gmailMeet || activity.javaClass.name.contains("HomeActivity")
                 val native = GmailNavigation.detect(activity, content, isMeet = isMeet) ?: return null
-                selectedIndex.intValue = if (isMeet) 2 else 0
+                selectedIndex.intValue = if (GmailNavigation.isComposeOpenOrOpening) 1 else if (isMeet) 2 else 0
                 return DetectedBar(native.container, native.items.mapIndexed { index, item ->
                     val key = when (index) {
                         0 -> TabKey.MESSAGES

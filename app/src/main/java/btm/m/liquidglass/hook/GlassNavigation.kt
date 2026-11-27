@@ -1437,13 +1437,9 @@ private fun HyperFloatingNavigationBar(
             pressedScale = 0.9f,
             onDragStopped = {
                 val target = targetValue.fastRoundToInt().fastCoerceIn(0, tabCount - 1)
-                val isActionTab = tabs.getOrNull(target)?.className == "PUBLISH"
-                if (isActionTab) {
-                    animateToValue(currentSelectedIndex.toFloat())
+                animateToValue(target.toFloat())
+                if (target != currentSelectedIndex || tabs.getOrNull(target)?.className == "PUBLISH") {
                     currentOnTabSelected(target)
-                } else {
-                    animateToValue(target.toFloat())
-                    if (target != currentSelectedIndex) currentOnTabSelected(target)
                 }
             },
             onDrag = { size, amount ->
@@ -1463,8 +1459,7 @@ private fun HyperFloatingNavigationBar(
                 val slotWidth = size.width.toFloat() / tabCount
                 if (slotWidth > 0f) {
                     val target = (position.x / slotWidth).toInt().fastCoerceIn(0, tabCount - 1)
-                    val isActionTab = tabs.getOrNull(target)?.className == "PUBLISH"
-                    animateToValue(if (isActionTab) currentSelectedIndex.toFloat() else target.toFloat())
+                    animateToValue(target.toFloat())
                     currentOnTabSelected(target)
                 }
             },

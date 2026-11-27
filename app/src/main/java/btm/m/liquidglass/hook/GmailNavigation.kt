@@ -88,6 +88,40 @@ internal object GmailNavigation {
         private set
 
     @Volatile
+    var isComposeOpenOrOpening: Boolean = false
+        private set
+
+    @Volatile
+    private var composeLaunchPending: Boolean = false
+
+    @Volatile
+    private var composeStateListener: (() -> Unit)? = null
+
+    fun setComposeStateListener(listener: (() -> Unit)?) {
+        composeStateListener = listener
+    }
+
+    fun desiredTabIndex(activity: Activity): Int {
+        if (isComposeOpenOrOpening) return 1
+        return if (activity.javaClass.name.contains("HomeActivity")) 2 else 0
+    }
+
+    private fun markComposeOpening() {
+        if (!isComposeOpenOrOpening) {
+            isComposeOpenOrOpening = true
+            composeStateListener?.invoke()
+        }
+    }
+
+    private fun markComposeClosed() {
+        composeLaunchPending = false
+        if (isComposeOpenOrOpening) {
+            isComposeOpenOrOpening = false
+            composeStateListener?.invoke()
+        }
+    }
+
+    @Volatile
     private var composeSheetHooksInstalled = false
     @Volatile
     private var cachedProxyHostClass: String? = null
@@ -257,6 +291,8 @@ internal object GmailNavigation {
                             val token = if (paramTypes.size > 2) chain.getArg(2) else null
                             val intent = chain.getArg(intentIdx) as? Intent
                             if (intent != null && isComposeIntent(intent, loader)) {
+                                composeLaunchPending = false
+                                markComposeOpening()
                                 val unwrappedCaller = unwrapActivity(who)
                                 val hostAct = (unwrappedCaller?.takeIf { !it.isFinishing && !it.isDestroyed })
                                     ?: currentActivity?.get()?.takeIf { !it.isFinishing && !it.isDestroyed }
@@ -410,6 +446,8 @@ internal object GmailNavigation {
                         }
                         val result = chain.proceed()
                         if (act != null && isComposeActivity(act)) {
+                            composeLaunchPending = false
+                            markComposeOpening()
                             activeComposeActivity = WeakReference(act)
                             applyZeroWindowTransition(act)
                             runCatching { act.setTranslucent(true) }
@@ -421,6 +459,21 @@ internal object GmailNavigation {
                         result
                     }
             }
+
+            val onDestroy = Activity::class.java.getDeclaredMethod("onDestroy").apply { isAccessible = true }
+            module.hook(onDestroy)
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    val act = chain.thisObject as? Activity
+                    val result = chain.proceed()
+                    if (act != null && isComposeActivity(act) && act.isFinishing) {
+                        if (activeComposeActivity?.get() === act) {
+                            activeComposeActivity = null
+                        }
+                        markComposeClosed()
+                    }
+                    result
+                }
 
             val onResume = Activity::class.java.getDeclaredMethod("onResume").apply { isAccessible = true }
             module.hook(onResume)
@@ -699,7 +752,11 @@ internal object GmailNavigation {
             parentView = parentView.parent as? ViewGroup
         }
 
-        val snapBitmap = pendingBackdropBitmap?.takeIf { !it.isRecycled }
+        val snapBitmap = launchingHostActivity?.get()
+            ?.takeIf { !it.isDestroyed && !isComposeActivity(it) }
+            ?.let(::captureHostSnapshot)
+            ?.also { pendingBackdropBitmap = it }
+            ?: pendingBackdropBitmap?.takeIf { !it.isRecycled }
         val hasBackdrop = snapBitmap != null
         val isProxiedSameTask = runCatching {
             activity.intent?.getBooleanExtra(EXTRA_PROXIED_COMPOSE, false) == true || !activity.isTaskRoot
@@ -899,6 +956,7 @@ internal object GmailNavigation {
         if (activeComposeActivity?.get() === activity) {
             activeComposeActivity = null
         }
+        markComposeClosed()
         applyZeroWindowTransition(activity)
         // CRITICAL: When Compose runs inside MailActivityGmail's single shared Task (!isTaskRoot),
         // call finish() ONLY so we pop Compose off the backstack without removing MailActivityGmail's Task!
@@ -1095,6 +1153,7 @@ internal object GmailNavigation {
         val act = hostActivity ?: currentActivity?.get() ?: return false
         return when (index) {
             0 -> {
+                markComposeClosed()
                 if (act.javaClass.name.contains("HomeActivity")) {
                     isTransitioning = false
                     try {
@@ -1117,28 +1176,62 @@ internal object GmailNavigation {
                 true
             }
             1 -> {
-                launchingHostActivity = WeakReference(act)
-                captureHostSnapshot(act)?.let { snap ->
-                    pendingBackdropBitmap = snap
+                if (composeLaunchPending) return true
+                val existingCompose = activeComposeActivity?.get()
+                if (existingCompose != null && !existingCompose.isFinishing && !existingCompose.isDestroyed) {
+                    markComposeOpening()
+                    return true
                 }
-                val btn = composeButtonRef?.get()
-                if (btn != null && btn.isAttachedToWindow && !act.javaClass.name.contains("HomeActivity")) {
-                    val clicked = btn.performClick()
-                    if (!clicked) btn.callOnClick()
-                } else {
-                    try {
-                        val intent = Intent("com.android.mail.intent.action.LAUNCH_COMPOSE")
-                            .setClassName(PACKAGE, COMPOSE_ACTIVITY)
-                            .addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION)
-                        val opts = ActivityOptions.makeCustomAnimation(act, 0, 0).toBundle()
-                        act.startActivity(intent, opts)
-                        applyZeroWindowTransition(act)
-                    } catch (_: Throwable) {
+                composeLaunchPending = true
+                markComposeOpening()
+                selectedIndex = 1
+                launchingHostActivity = WeakReference(act)
+
+                val triggerCompose = Runnable {
+                    if (act.isFinishing || act.isDestroyed) {
+                        markComposeClosed()
+                        return@Runnable
                     }
+                    captureHostSnapshot(act)?.let { snap ->
+                        pendingBackdropBitmap = snap
+                    }
+                    val btn = composeButtonRef?.get()
+                    var launched = false
+                    if (btn != null && btn.isAttachedToWindow && !act.javaClass.name.contains("HomeActivity")) {
+                        launched = btn.performClick()
+                        if (!launched) {
+                            launched = btn.callOnClick()
+                        }
+                    }
+                    if (!launched) {
+                        try {
+                            val intent = Intent("com.android.mail.intent.action.LAUNCH_COMPOSE")
+                                .setClassName(PACKAGE, COMPOSE_ACTIVITY)
+                                .addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION)
+                            val opts = ActivityOptions.makeCustomAnimation(act, 0, 0).toBundle()
+                            act.startActivity(intent, opts)
+                            applyZeroWindowTransition(act)
+                        } catch (_: Throwable) {
+                            markComposeClosed()
+                        }
+                    }
+                    act.window?.decorView?.postDelayed({
+                        if (composeLaunchPending && activeComposeActivity?.get() == null) {
+                            markComposeClosed()
+                        }
+                    }, 1500L)
+                }
+
+                val decor = act.window?.decorView
+                if (decor != null) {
+                    decor.postDelayed(triggerCompose, 95L)
+                } else {
+                    triggerCompose.run()
                 }
                 true
             }
             2 -> {
+                markComposeClosed()
                 if (!act.javaClass.name.contains("HomeActivity")) {
                     isTransitioning = false
                     try {
