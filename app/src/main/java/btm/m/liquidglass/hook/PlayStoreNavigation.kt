@@ -243,14 +243,13 @@ internal object PlayStoreNavigation {
                                 }
                             }
                         }
-                        // Keep the original visibility (NavShown) so Play Store's Scaffold preserves
-                        // its 64dp bottom contentPadding for end-of-page scrolling, while passing an
-                        // empty items list so no native icons/labels are composed.
+                        // Pass NavHidden (aosc.a) so Play Store's Scaffold extends the scrolling
+                        // viewport all the way to the bottom edge (y=2400) with zero cutoff bar.
                         chain.proceed(arrayOf(
-                            emptyList<Any>(),
-                            0,
-                            false,
-                            chain.getArg(3),
+                            chain.getArg(0),
+                            chain.getArg(1),
+                            chain.getArg(2),
+                            navHidden,
                             chain.getArg(4),
                             chain.getArg(5)
                         ))
