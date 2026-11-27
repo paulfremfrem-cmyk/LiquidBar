@@ -234,7 +234,7 @@ internal object PlayStoreNavigation {
                                 resolved.actionClass.declaredFields.firstOrNull()?.apply { isAccessible = true }?.get(it)
                             }
 
-                            if (items != null) {
+                            if (!items.isNullOrEmpty()) {
                                 currentItems = items.filterNotNull()
                                 selectedIndex = selected
                                 if (onClick != null) currentOnClick = onClick
@@ -243,31 +243,32 @@ internal object PlayStoreNavigation {
                                 }
                             }
                         }
+                        // Keep the original visibility (NavShown) so Play Store's Scaffold preserves
+                        // its 64dp bottom contentPadding for end-of-page scrolling, while passing an
+                        // empty items list so no native icons/labels are composed.
                         chain.proceed(arrayOf(
-                            chain.getArg(0),
-                            chain.getArg(1),
-                            chain.getArg(2),
-                            navHidden,
+                            emptyList<Any>(),
+                            0,
+                            false,
+                            chain.getArg(3),
                             chain.getArg(4),
                             chain.getArg(5)
                         ))
                     }
 
-                // Short-circuit Play Store's @Composable PersistentNav renderers so the native
-                // bottom bar is never composed at all, even when we supply an 88dp bottom
-                // navigationBars WindowInset to clear end-of-page scroll content.
+                // Force Play Store's PersistentNav Surface/NavigationBar containerColor to
+                // Color.Transparent (0L) so the 64dp bottomBar spacer is 100% invisible.
                 resolved.rendererClass?.declaredMethods?.filter { m ->
                     java.lang.reflect.Modifier.isStatic(m.modifiers) &&
-                        m.returnType == Void.TYPE &&
-                        m.parameterTypes.size >= 6 &&
-                        m.parameterTypes.last() == Int::class.javaPrimitiveType &&
-                        m.parameterTypes.any { it == resolved.dataClass }
-                }?.forEach { renderMethod ->
+                        m.returnType == Long::class.javaPrimitiveType &&
+                        m.parameterCount == 1 &&
+                        m.parameterTypes[0].isInterface
+                }?.forEach { colorMethod ->
                     runCatching {
-                        renderMethod.isAccessible = true
-                        module.hook(renderMethod)
+                        colorMethod.isAccessible = true
+                        module.hook(colorMethod)
                             .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-                            .intercept { null }
+                            .intercept { 0L }
                     }
                 }
 
