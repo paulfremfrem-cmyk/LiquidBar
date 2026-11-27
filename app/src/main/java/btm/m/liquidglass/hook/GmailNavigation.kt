@@ -202,6 +202,7 @@ internal object GmailNavigation {
                     if (isComposeActivity(act) && act != null) {
                         applyZeroWindowTransition(act)
                         runCatching { act.setTranslucent(true) }
+                        excludeComposeTaskFromRecents(act)
                         ImmersiveNavigationHooks.activate(act)
                         setupIosComposeSheet(act)
                         registerIosBackCallback(act)
@@ -217,6 +218,7 @@ internal object GmailNavigation {
                     val act = chain.thisObject as? Activity
                     if (isComposeActivity(act) && act != null) {
                         applyZeroWindowTransition(act)
+                        excludeComposeTaskFromRecents(act)
                     }
                     result
                 }
@@ -274,6 +276,20 @@ internal object GmailNavigation {
                         }
                         null
                     }
+            }
+        }
+    }
+
+    private fun excludeComposeTaskFromRecents(activity: Activity) {
+        runCatching {
+            val am = activity.getSystemService(Context.ACTIVITY_SERVICE) as? android.app.ActivityManager ?: return
+            am.appTasks.forEach { task ->
+                val info = runCatching { task.taskInfo }.getOrNull() ?: return@forEach
+                val baseCls = info.baseIntent?.component?.className.orEmpty()
+                val topCls = info.topActivity?.className.orEmpty()
+                if (baseCls.contains("Compose", ignoreCase = true) || topCls.contains("Compose", ignoreCase = true)) {
+                    task.setExcludeFromRecents(true)
+                }
             }
         }
     }
