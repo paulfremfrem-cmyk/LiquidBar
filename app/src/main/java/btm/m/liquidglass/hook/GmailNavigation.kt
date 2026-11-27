@@ -4,18 +4,24 @@ import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.app.Activity
+import android.app.ActivityManager
 import android.app.ActivityOptions
 import android.app.Instrumentation
+import android.content.ComponentName
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Outline
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
+import android.os.PersistableBundle
+import android.os.SystemClock
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.VelocityTracker
@@ -24,6 +30,7 @@ import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.ViewOutlineProvider
 import android.view.WindowInsets
+import android.view.WindowManager
 import android.view.animation.PathInterpolator
 import android.view.inputmethod.InputMethodManager
 import android.widget.FrameLayout
@@ -33,8 +40,10 @@ import androidx.core.view.WindowCompat
 import io.github.libxposed.api.XposedInterface
 import io.github.libxposed.api.XposedModule
 import java.lang.ref.WeakReference
+import java.lang.reflect.Method
 import java.util.Collections
 import java.util.WeakHashMap
+import kotlin.math.abs
 
 internal object GmailNavigation {
     const val PACKAGE = "com.google.android.gm"
@@ -42,6 +51,19 @@ internal object GmailNavigation {
     const val MEET_ACTIVITY = "com.google.android.libraries.communications.conference.ui.largescreen.HomeActivity"
     const val COMPOSE_ACTIVITY = "com.google.android.gm.ComposeActivityGmail"
     private const val REAL_COMPOSE_ACTIVITY = "com.google.android.apps.gmail.libraries.compose.ComposeActivityGmail"
+    private const val REAL_COMPOSE_EXTERNAL_ACTIVITY = "com.google.android.apps.gmail.libraries.compose.ComposeActivityGmailExternal"
+
+    // Standard-launchMode, non-document, default-taskAffinity ("com.google.android.gm") host activities
+    // declared in Gmail's AndroidManifest.xml with enableOnBackInvokedCallback=false.
+    // Routing Compose intents through one of these prevents system_server from creating a second
+    // com.google.android.gm.compose document Task/Window!
+    private val PROXY_HOST_CANDIDATES = arrayOf(
+        "com.android.email.activity.setup.EmailFolderSettingsActivity",
+        "com.google.android.apps.gmail.libraries.settings.LabelSettingsActivity"
+    )
+    private const val EXTRA_REAL_COMPOSE_INTENT = "__liquidbar_real_compose_intent__"
+    private const val EXTRA_REAL_COMPOSE_CLASS = "__liquidbar_real_compose_class__"
+    private const val EXTRA_PROXIED_COMPOSE = "__liquidbar_proxied_compose__"
 
     data class Item(
         val view: View,
@@ -59,6 +81,7 @@ internal object GmailNavigation {
     )
 
     private var currentActivity: WeakReference<Activity>? = null
+    private var activeComposeActivity: WeakReference<Activity>? = null
     private var composeButtonRef: WeakReference<View>? = null
     private var bottomNavRef: WeakReference<ViewGroup>? = null
     var selectedIndex: Int = 0
@@ -67,17 +90,32 @@ internal object GmailNavigation {
     @Volatile
     private var composeSheetHooksInstalled = false
     @Volatile
+    private var cachedProxyHostClass: String? = null
+    @Volatile
     private var pendingBackdropBitmap: Bitmap? = null
+    @Volatile
+    private var pendingRealComposeIntent: Intent? = null
     private var launchingHostActivity: WeakReference<Activity>? = null
 
     private data class ComposeSheetState(
+        val backdropBgView: View,
         val backdropImage: ImageView,
+        val hasBackdrop: Boolean,
         val scrimView: View,
         val sheetTarget: View,
         val screenHeight: Int,
+        val statusBarHeight: Int,
+        val sheetTopOffset: Int,
+        val isProxiedSameTask: Boolean,
+        var backdropCornerRadius: Float = 0f,
         var isDismissing: Boolean = false,
         var allowRealFinish: Boolean = false,
-        var activeAnimator: ValueAnimator? = null
+        var activeAnimator: ValueAnimator? = null,
+        var isDraggingSheet: Boolean = false,
+        var touchInDragZone: Boolean = false,
+        var downRawX: Float = 0f,
+        var downRawY: Float = 0f,
+        var velocityTracker: VelocityTracker? = null
     )
 
     private val composeSheets = Collections.synchronizedMap(WeakHashMap<Activity, ComposeSheetState>())
@@ -93,13 +131,55 @@ internal object GmailNavigation {
         }
     }
 
-    private fun isComposeIntent(intent: Intent?): Boolean {
+    private fun unwrapActivity(context: Context?): Activity? {
+        var cur = context
+        var depth = 0
+        while (cur != null && depth < 12) {
+            if (cur is Activity) return cur
+            cur = (cur as? ContextWrapper)?.baseContext
+            depth++
+        }
+        return null
+    }
+
+    private fun resolveProxyHostActivity(context: Context): String? {
+        cachedProxyHostClass?.let { return it }
+        val pm = context.packageManager
+        for (candidate in PROXY_HOST_CANDIDATES) {
+            val ok = runCatching {
+                val info = pm.getActivityInfo(ComponentName(PACKAGE, candidate), 0)
+                info.enabled && info.documentLaunchMode == 0 && info.launchMode == 0
+            }.getOrDefault(false)
+            if (ok) {
+                cachedProxyHostClass = candidate
+                return candidate
+            }
+        }
+        return null
+    }
+
+    private fun isComposeIntent(intent: Intent?, loader: ClassLoader? = null): Boolean {
         intent ?: return false
         val cls = intent.component?.className.orEmpty()
+        if (cls in PROXY_HOST_CANDIDATES) return false
         val action = intent.action.orEmpty()
-        return cls.contains("ComposeActivityGmail", ignoreCase = true) ||
+        val matchesTarget = cls.contains("ComposeActivityGmail", ignoreCase = true) ||
             cls.contains("ComposeV2", ignoreCase = true) ||
             action == "com.android.mail.intent.action.LAUNCH_COMPOSE"
+        if (!matchesTarget) return false
+        if (loader != null) {
+            runCatching { intent.setExtrasClassLoader(loader) }
+        }
+        return runCatching { !intent.hasExtra(EXTRA_REAL_COMPOSE_INTENT) }.getOrDefault(true)
+    }
+
+    private fun targetRealComposeClass(intent: Intent): String {
+        val cls = intent.component?.className.orEmpty()
+        return if (cls.contains("External", ignoreCase = true)) {
+            REAL_COMPOSE_EXTERNAL_ACTIVITY
+        } else {
+            REAL_COMPOSE_ACTIVITY
+        }
     }
 
     private fun isComposeActivity(activity: Activity?): Boolean {
@@ -112,7 +192,6 @@ internal object GmailNavigation {
         val w = decor.width
         val h = decor.height
         if (w <= 0 || h <= 0) return@runCatching null
-        // Downscale slightly (0.75x) for ultra-fast <2ms capture while staying razor-sharp at 0.93x sheet scale
         val scale = 0.75f
         val bw = (w * scale).toInt().coerceAtLeast(1)
         val bh = (h * scale).toInt().coerceAtLeast(1)
@@ -123,59 +202,112 @@ internal object GmailNavigation {
         bitmap
     }.getOrNull()
 
+    private fun buildSameTaskProxyIntent(proxyClass: String, original: Intent): Intent {
+        val clonedOriginal = Intent(original)
+        val realClass = targetRealComposeClass(original)
+        if (clonedOriginal.component == null || clonedOriginal.component?.className?.contains("ComposeV2") == true) {
+            clonedOriginal.component = ComponentName(PACKAGE, realClass)
+        }
+        pendingRealComposeIntent = Intent(clonedOriginal)
+        val keptFlags = original.flags and (
+            Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or
+                Intent.FLAG_GRANT_PREFIX_URI_PERMISSION
+            )
+        return Intent()
+            .setClassName(PACKAGE, proxyClass)
+            .addFlags(keptFlags or Intent.FLAG_ACTIVITY_NO_ANIMATION)
+            .apply {
+                if (original.clipData != null) {
+                    clipData = original.clipData
+                }
+                putExtra(EXTRA_REAL_COMPOSE_CLASS, realClass)
+                putExtra(EXTRA_REAL_COMPOSE_INTENT, clonedOriginal)
+            }
+    }
+
     fun installComposeSheetHooks(module: XposedModule, loader: ClassLoader) {
         if (composeSheetHooksInstalled) return
         synchronized(this) {
             if (composeSheetHooksInstalled) return
             composeSheetHooksInstalled = true
 
-            // 1. Intercept all startActivity calls inside Gmail targeting ComposeActivityGmail
-            // so HyperOS never plays its cross-task new-window zoom animation.
+            // 1. Intercept all startActivity calls inside Gmail targeting ComposeActivityGmail and
+            // substitute a same-task, non-document proxy component so system_server places Compose
+            // directly onto MailActivityGmail's single Task (zero second window!).
             Instrumentation::class.java.declaredMethods
                 .filter { it.name == "execStartActivity" }
                 .forEach { method ->
                     method.isAccessible = true
                     val paramTypes = method.parameterTypes
                     val intentIdx = paramTypes.indexOfFirst { it == Intent::class.java }
+                    val reqCodeIdx = if (intentIdx >= 0 && intentIdx + 1 < paramTypes.size && paramTypes[intentIdx + 1] == Int::class.javaPrimitiveType) {
+                        intentIdx + 1
+                    } else {
+                        -1
+                    }
                     val bundleIdx = paramTypes.indexOfLast { it == Bundle::class.java }
                     if (intentIdx < 0) return@forEach
 
                     module.hook(method)
                         .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                         .intercept { chain ->
-                            val who = chain.getArg(0)
+                            val who = chain.getArg(0) as? Context
+                            val token = if (paramTypes.size > 2) chain.getArg(2) else null
                             val intent = chain.getArg(intentIdx) as? Intent
-                            if (isComposeIntent(intent)) {
-                                val hostAct = (who as? Activity) ?: currentActivity?.get()
+                            if (intent != null && isComposeIntent(intent, loader)) {
+                                val unwrappedCaller = unwrapActivity(who)
+                                val hostAct = (unwrappedCaller?.takeIf { !it.isFinishing && !it.isDestroyed })
+                                    ?: currentActivity?.get()?.takeIf { !it.isFinishing && !it.isDestroyed }
+
                                 if (hostAct != null && !isComposeActivity(hostAct)) {
                                     launchingHostActivity = WeakReference(hostAct)
                                     captureHostSnapshot(hostAct)?.let { snap ->
                                         pendingBackdropBitmap = snap
                                     }
                                 }
-                                intent?.apply {
-                                    removeFlags(Intent.FLAG_ACTIVITY_NEW_DOCUMENT)
-                                    removeFlags(Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
-                                    addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION)
-                                }
-                                if (bundleIdx >= 0 && hostAct != null) {
-                                    val zeroAnim = runCatching {
-                                        ActivityOptions.makeCustomAnimation(hostAct, 0, 0).toBundle()
-                                    }.getOrNull()
-                                    if (zeroAnim != null) {
+
+                                val ctxForResolve = hostAct ?: who
+                                val proxyClass = ctxForResolve?.let(::resolveProxyHostActivity)
+                                val zeroAnim = if (hostAct != null) {
+                                    runCatching { ActivityOptions.makeCustomAnimation(hostAct, 0, 0).toBundle() }.getOrNull()
+                                } else null
+
+                                if (proxyClass != null && hostAct != null) {
+                                    val proxyIntent = buildSameTaskProxyIntent(proxyClass, intent)
+                                    val reqCode = if (reqCodeIdx >= 0) (chain.getArg(reqCodeIdx) as? Int ?: -1) else -1
+
+                                    if (token != null) {
                                         val args = Array(paramTypes.size) { idx ->
-                                            if (idx == bundleIdx) {
-                                                val existing = chain.getArg(idx) as? Bundle
-                                                if (existing != null) Bundle(existing).apply { putAll(zeroAnim) } else zeroAnim
-                                            } else {
-                                                chain.getArg(idx)
+                                            when (idx) {
+                                                intentIdx -> proxyIntent
+                                                bundleIdx -> {
+                                                    val existing = chain.getArg(idx) as? Bundle
+                                                    if (zeroAnim != null) {
+                                                        if (existing != null) Bundle(existing).apply { putAll(zeroAnim) } else zeroAnim
+                                                    } else existing
+                                                }
+                                                else -> chain.getArg(idx)
                                             }
                                         }
                                         val res = chain.proceed(args)
                                         applyZeroWindowTransition(hostAct)
                                         return@intercept res
+                                    } else if (reqCode < 0) {
+                                        if (zeroAnim != null) {
+                                            hostAct.startActivity(proxyIntent, zeroAnim)
+                                        } else {
+                                            hostAct.startActivity(proxyIntent)
+                                        }
+                                        applyZeroWindowTransition(hostAct)
+                                        return@intercept null
                                     }
                                 }
+
+                                intent.removeFlags(Intent.FLAG_ACTIVITY_NEW_DOCUMENT)
+                                intent.removeFlags(Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
+                                intent.addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION)
                                 val res = chain.proceed()
                                 if (hostAct != null) applyZeroWindowTransition(hostAct)
                                 return@intercept res
@@ -184,31 +316,111 @@ internal object GmailNavigation {
                         }
                 }
 
-            // 2. Hook ComposeActivityGmail lifecycle to render it as an iOS bottom sheet
-            val onCreate = Activity::class.java.getDeclaredMethod("onCreate", Bundle::class.java).apply { isAccessible = true }
-            module.hook(onCreate)
-                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-                .intercept { chain ->
-                    val act = chain.thisObject as? Activity
-                    if (isComposeActivity(act) && act != null) {
-                        applyZeroWindowTransition(act)
-                        runCatching {
-                            act.setTranslucent(true)
-                            act.window.setWindowAnimations(0)
-                            act.window.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+            // 2. Swap the proxy component back to the real ComposeActivityGmail at instantiation time
+            // before Activity.attach() runs!
+            runCatching {
+                val newActMethod = Instrumentation::class.java.getDeclaredMethod(
+                    "newActivity",
+                    ClassLoader::class.java,
+                    String::class.java,
+                    Intent::class.java
+                ).apply { isAccessible = true }
+
+                module.hook(newActMethod)
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept { chain ->
+                        val cl = (chain.getArg(0) as? ClassLoader) ?: loader
+                        val className = chain.getArg(1) as? String
+                        val intent = chain.getArg(2) as? Intent
+                        if (className != null && className in PROXY_HOST_CANDIDATES && intent != null) {
+                            runCatching { intent.setExtrasClassLoader(cl) }
+                            val hasProxyMarker = runCatching { intent.hasExtra(EXTRA_REAL_COMPOSE_INTENT) }.getOrDefault(false)
+                            if (hasProxyMarker || pendingRealComposeIntent != null) {
+                                val realClass = runCatching {
+                                    intent.getStringExtra(EXTRA_REAL_COMPOSE_CLASS)
+                                }.getOrNull().takeUnless { it.isNullOrBlank() } ?: REAL_COMPOSE_ACTIVITY
+
+                                @Suppress("DEPRECATION")
+                                val extractedRealIntent: Intent? = pendingRealComposeIntent ?: runCatching {
+                                    if (Build.VERSION.SDK_INT >= 33) {
+                                        intent.getParcelableExtra(EXTRA_REAL_COMPOSE_INTENT, Intent::class.java)
+                                    } else {
+                                        intent.getParcelableExtra(EXTRA_REAL_COMPOSE_INTENT) as? Intent
+                                    }
+                                }.getOrNull()
+                                pendingRealComposeIntent = null
+
+                                val realComp = ComponentName(PACKAGE, realClass)
+                                if (extractedRealIntent != null) {
+                                    runCatching { extractedRealIntent.setExtrasClassLoader(cl) }
+                                    intent.action = extractedRealIntent.action ?: "com.android.mail.intent.action.LAUNCH_COMPOSE"
+                                    intent.setDataAndType(extractedRealIntent.data, extractedRealIntent.type)
+                                    intent.component = extractedRealIntent.component ?: realComp
+                                    if (extractedRealIntent.clipData != null) {
+                                        intent.clipData = extractedRealIntent.clipData
+                                    }
+                                    val realExtras = runCatching { extractedRealIntent.extras }.getOrNull()
+                                    intent.replaceExtras(realExtras)
+                                } else {
+                                    intent.removeExtra(EXTRA_REAL_COMPOSE_INTENT)
+                                    intent.removeExtra(EXTRA_REAL_COMPOSE_CLASS)
+                                    intent.action = "com.android.mail.intent.action.LAUNCH_COMPOSE"
+                                    intent.component = realComp
+                                }
+                                intent.putExtra(EXTRA_PROXIED_COMPOSE, true)
+
+                                val targetClass = cl.loadClass(realClass)
+                                val ctor = targetClass.getDeclaredConstructor().apply { isAccessible = true }
+                                return@intercept ctor.newInstance() as Activity
+                            }
                         }
+                        chain.proceed()
                     }
-                    val result = chain.proceed()
-                    if (isComposeActivity(act) && act != null) {
-                        applyZeroWindowTransition(act)
-                        runCatching { act.setTranslucent(true) }
-                        excludeComposeTaskFromRecents(act)
-                        ImmersiveNavigationHooks.activate(act)
-                        setupIosComposeSheet(act)
-                        registerIosBackCallback(act)
+            }
+
+            // 3. Fix up Theme (@style for ComposeActivityGmail), ActivityInfo, ComponentName, and
+            // translucent window BEFORE ComposeActivityGmail.onCreate() executes, then mount the iOS sheet!
+            val onCreateMethods = mutableListOf<Method>()
+            runCatching {
+                onCreateMethods.add(
+                    Instrumentation::class.java.getDeclaredMethod(
+                        "callActivityOnCreate",
+                        Activity::class.java,
+                        Bundle::class.java
+                    ).apply { isAccessible = true }
+                )
+            }
+            runCatching {
+                onCreateMethods.add(
+                    Instrumentation::class.java.getDeclaredMethod(
+                        "callActivityOnCreate",
+                        Activity::class.java,
+                        Bundle::class.java,
+                        PersistableBundle::class.java
+                    ).apply { isAccessible = true }
+                )
+            }
+            onCreateMethods.forEach { createMethod ->
+                module.hook(createMethod)
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept { chain ->
+                        val act = chain.getArg(0) as? Activity
+                        if (act != null && isComposeActivity(act)) {
+                            prepareComposeActivityBeforeCreate(act)
+                        }
+                        val result = chain.proceed()
+                        if (act != null && isComposeActivity(act)) {
+                            activeComposeActivity = WeakReference(act)
+                            applyZeroWindowTransition(act)
+                            runCatching { act.setTranslucent(true) }
+                            cleanupSeparateComposeTasks(act)
+                            ImmersiveNavigationHooks.activate(act)
+                            setupIosComposeSheet(act)
+                            registerIosBackCallback(act)
+                        }
+                        result
                     }
-                    result
-                }
+            }
 
             val onResume = Activity::class.java.getDeclaredMethod("onResume").apply { isAccessible = true }
             module.hook(onResume)
@@ -216,19 +428,43 @@ internal object GmailNavigation {
                 .intercept { chain ->
                     val result = chain.proceed()
                     val act = chain.thisObject as? Activity
-                    if (isComposeActivity(act) && act != null) {
+                    if (act != null && isComposeActivity(act)) {
+                        activeComposeActivity = WeakReference(act)
                         applyZeroWindowTransition(act)
-                        excludeComposeTaskFromRecents(act)
                     }
                     result
                 }
 
-            // Hook back press on ComposeActivityGmail so system back triggers our smooth slide-down
-            val onBackTargets = linkedSetOf<java.lang.reflect.Method>()
-            runCatching { onBackTargets.add(Activity::class.java.getDeclaredMethod("onBackPressed").apply { isAccessible = true }) }
+            // 4. Non-intrusive iOS pull-down-to-dismiss gesture via Activity.dispatchTouchEvent:
+            // Taps on ANY toolbar button (Back, AI Write, Attach, Send, More) pass straight through,
+            // while a downward vertical drag starting on the sheet header smoothly drags the sheet!
             runCatching {
-                val composeCls = Class.forName(REAL_COMPOSE_ACTIVITY, false, loader)
-                onBackTargets.add(composeCls.getDeclaredMethod("onBackPressed").apply { isAccessible = true })
+                val dispatchTouch = Activity::class.java.getDeclaredMethod("dispatchTouchEvent", MotionEvent::class.java).apply {
+                    isAccessible = true
+                }
+                module.hook(dispatchTouch)
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept { chain ->
+                        val act = chain.thisObject as? Activity
+                        val ev = chain.getArg(0) as? MotionEvent
+                        val state = if (act != null && isComposeActivity(act)) composeSheets[act] else null
+                        if (act != null && ev != null && state != null) {
+                            if (handleComposeSheetTouch(act, state, ev) { cancelEv -> chain.proceed(arrayOf(cancelEv)) }) {
+                                return@intercept true
+                            }
+                        }
+                        chain.proceed()
+                    }
+            }
+
+            // 5. Hook Back press on ComposeActivityGmail so system Back triggers our smooth iOS slide-down
+            val onBackTargets = linkedSetOf<Method>()
+            runCatching { onBackTargets.add(Activity::class.java.getDeclaredMethod("onBackPressed").apply { isAccessible = true }) }
+            listOf(REAL_COMPOSE_ACTIVITY, REAL_COMPOSE_EXTERNAL_ACTIVITY).forEach { clsName ->
+                runCatching {
+                    val composeCls = Class.forName(clsName, false, loader)
+                    onBackTargets.add(composeCls.getDeclaredMethod("onBackPressed").apply { isAccessible = true })
+                }
             }
             onBackTargets.forEach { backMethod ->
                 module.hook(backMethod)
@@ -244,24 +480,22 @@ internal object GmailNavigation {
                     }
             }
 
-            // Hook finish() on both Activity and ComposeActivityGmail (which overrides finish() as final)
-            val finishTargets = linkedSetOf<java.lang.reflect.Method>()
-            runCatching {
-                finishTargets.add(Activity::class.java.getDeclaredMethod("finish").apply { isAccessible = true })
-            }
-            runCatching {
-                finishTargets.add(Activity::class.java.getDeclaredMethod("finishAfterTransition").apply { isAccessible = true })
-            }
-            runCatching {
-                val composeCls = Class.forName(REAL_COMPOSE_ACTIVITY, false, loader)
-                finishTargets.add(composeCls.getDeclaredMethod("finish").apply { isAccessible = true })
+            // 6. Hook finish() on Activity and ComposeActivityGmail (final override)
+            val finishTargets = linkedSetOf<Method>()
+            runCatching { finishTargets.add(Activity::class.java.getDeclaredMethod("finish").apply { isAccessible = true }) }
+            runCatching { finishTargets.add(Activity::class.java.getDeclaredMethod("finishAfterTransition").apply { isAccessible = true }) }
+            listOf(REAL_COMPOSE_ACTIVITY, REAL_COMPOSE_EXTERNAL_ACTIVITY).forEach { clsName ->
+                runCatching {
+                    val composeCls = Class.forName(clsName, false, loader)
+                    finishTargets.add(composeCls.getDeclaredMethod("finish").apply { isAccessible = true })
+                }
             }
             finishTargets.forEach { finishMethod ->
                 module.hook(finishMethod)
                     .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                     .intercept { chain ->
                         val act = chain.thisObject as? Activity
-                        if (!isComposeActivity(act) || act == null) {
+                        if (act == null || !isComposeActivity(act)) {
                             return@intercept chain.proceed()
                         }
                         val state = composeSheets[act]
@@ -280,15 +514,135 @@ internal object GmailNavigation {
         }
     }
 
-    private fun excludeComposeTaskFromRecents(activity: Activity) {
+    private fun handleComposeSheetTouch(
+        activity: Activity,
+        state: ComposeSheetState,
+        ev: MotionEvent,
+        dispatchCancelToUnderlying: (MotionEvent) -> Unit
+    ): Boolean {
+        if (state.isDismissing) return true
+        val density = activity.resources.displayMetrics.density
+        val touchSlop = ViewConfiguration.get(activity).scaledTouchSlop
+
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                val headerBottomY = state.sheetTopOffset + (78f * density)
+                state.touchInDragZone = ev.rawY >= (state.sheetTopOffset - 12f * density) && ev.rawY <= headerBottomY
+                state.isDraggingSheet = false
+                state.downRawX = ev.rawX
+                state.downRawY = ev.rawY
+                state.velocityTracker?.recycle()
+                state.velocityTracker = if (state.touchInDragZone) {
+                    VelocityTracker.obtain().also { it.addMovement(ev) }
+                } else null
+                return false
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (!state.touchInDragZone) return false
+                state.velocityTracker?.addMovement(ev)
+                val dy = ev.rawY - state.downRawY
+                val dx = ev.rawX - state.downRawX
+                if (!state.isDraggingSheet && dy > touchSlop && dy > abs(dx) * 1.15f) {
+                    state.isDraggingSheet = true
+                    state.activeAnimator?.cancel()
+                    hideKeyboard(activity)
+                    val now = SystemClock.uptimeMillis()
+                    val cancelEvent = MotionEvent.obtain(now, now, MotionEvent.ACTION_CANCEL, ev.x, ev.y, 0)
+                    runCatching { dispatchCancelToUnderlying(cancelEvent) }
+                    cancelEvent.recycle()
+                }
+                if (state.isDraggingSheet) {
+                    val clampedDy = dy.coerceAtLeast(0f)
+                    val openFraction = (1f - clampedDy / state.screenHeight.coerceAtLeast(1)).coerceIn(0f, 1f)
+                    applySheetProgress(state, openFraction, density)
+                    return true
+                }
+                return false
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                if (!state.touchInDragZone) return false
+                state.touchInDragZone = false
+                state.velocityTracker?.addMovement(ev)
+                state.velocityTracker?.computeCurrentVelocity(1000)
+                val vy = state.velocityTracker?.yVelocity ?: 0f
+                state.velocityTracker?.recycle()
+                state.velocityTracker = null
+
+                if (state.isDraggingSheet) {
+                    state.isDraggingSheet = false
+                    val currentTranslation = state.sheetTarget.translationY
+                    if (currentTranslation > 125f * density || vy > 820f * density) {
+                        animateDismissComposeSheet(activity, state)
+                    } else {
+                        val startProgress = (1f - currentTranslation / state.screenHeight.coerceAtLeast(1)).coerceIn(0f, 1f)
+                        ValueAnimator.ofFloat(startProgress, 1f).apply {
+                            duration = 260L
+                            interpolator = iosSheetInterpolator
+                            addUpdateListener { a ->
+                                applySheetProgress(state, a.animatedValue as Float, density)
+                            }
+                            state.activeAnimator = this
+                            start()
+                        }
+                    }
+                    return true
+                }
+                return false
+            }
+            else -> return state.isDraggingSheet
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun prepareComposeActivityBeforeCreate(act: Activity) {
+        applyZeroWindowTransition(act)
+        val realComp = ComponentName(PACKAGE, act.javaClass.name)
         runCatching {
-            val am = activity.getSystemService(Context.ACTIVITY_SERVICE) as? android.app.ActivityManager ?: return
+            val realInfo = act.packageManager.getActivityInfo(realComp, 0)
+            if (realInfo.themeResource != 0) {
+                act.setTheme(realInfo.themeResource)
+            }
+            runCatching {
+                Activity::class.java.getDeclaredField("mActivityInfo").apply { isAccessible = true }.set(act, realInfo)
+            }
+            runCatching {
+                Activity::class.java.getDeclaredField("mComponent").apply { isAccessible = true }.set(act, realComp)
+            }
+            val softMode = if (realInfo.softInputMode != 0) {
+                realInfo.softInputMode
+            } else {
+                WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+            }
+            act.window?.setSoftInputMode(softMode)
+        }
+        runCatching {
+            act.setTranslucent(true)
+            act.window?.setWindowAnimations(0)
+            act.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+        }
+    }
+
+    /**
+     * Removes any stale separate `com.google.android.gm.compose` task left over from previous launches,
+     * while NEVER touching the main `MailActivityGmail` shared task!
+     */
+    private fun cleanupSeparateComposeTasks(referenceActivity: Activity) {
+        runCatching {
+            val am = referenceActivity.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return
+            val myTaskId = referenceActivity.taskId
+            val isMainHost = !isComposeActivity(referenceActivity)
             am.appTasks.forEach { task ->
                 val info = runCatching { task.taskInfo }.getOrNull() ?: return@forEach
-                val baseCls = info.baseIntent?.component?.className.orEmpty()
+                val baseCls = info.baseIntent.component?.className.orEmpty()
                 val topCls = info.topActivity?.className.orEmpty()
-                if (baseCls.contains("Compose", ignoreCase = true) || topCls.contains("Compose", ignoreCase = true)) {
-                    task.setExcludeFromRecents(true)
+                val looksLikeSeparateComposeTask = baseCls.contains("Compose", ignoreCase = true) ||
+                    (topCls.contains("Compose", ignoreCase = true) && !baseCls.contains("MailActivity", ignoreCase = true) && !baseCls.contains("ConversationList", ignoreCase = true))
+                if (looksLikeSeparateComposeTask) {
+                    if (isMainHost && info.taskId != myTaskId) {
+                        runCatching { task.finishAndRemoveTask() }
+                    } else if (!isMainHost && referenceActivity.isTaskRoot && info.taskId == myTaskId) {
+                        runCatching { task.setExcludeFromRecents(true) }
+                    }
                 }
             }
         }
@@ -334,6 +688,7 @@ internal object GmailNavigation {
         val density = activity.resources.displayMetrics.density
         val metrics = activity.resources.displayMetrics
         val screenHeight = metrics.heightPixels.takeIf { it > 0 } ?: 2400
+        val sb = statusBarHeight(activity)
         val cornerRadius = 26f * density
 
         decor.setBackgroundColor(Color.TRANSPARENT)
@@ -344,20 +699,25 @@ internal object GmailNavigation {
             parentView = parentView.parent as? ViewGroup
         }
 
-        // Layer 0: iOS parent window backdrop + dim scrim inside decorView
+        val snapBitmap = pendingBackdropBitmap?.takeIf { !it.isRecycled }
+        val hasBackdrop = snapBitmap != null
+        val isProxiedSameTask = runCatching {
+            activity.intent?.getBooleanExtra(EXTRA_PROXIED_COMPOSE, false) == true || !activity.isTaskRoot
+        }.getOrDefault(!activity.isTaskRoot)
+
+        // Layer 0: Black iOS stage + receding rounded parent inbox card + dim scrim
         val backdropContainer = FrameLayout(activity).apply {
             setBackgroundColor(Color.TRANSPARENT)
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
         }
+        val backdropBgView = View(activity).apply {
+            setBackgroundColor(Color.BLACK)
+            alpha = 0f
+        }
         val backdropImage = ImageView(activity).apply {
             scaleType = ImageView.ScaleType.FIT_XY
-            pendingBackdropBitmap?.takeIf { !it.isRecycled }?.let(::setImageBitmap)
-            outlineProvider = object : ViewOutlineProvider() {
-                override fun getOutline(view: View, outline: Outline) {
-                    if (view.width > 0 && view.height > 0) {
-                        outline.setRoundRect(0, 0, view.width, view.height, 22f * density)
-                    }
-                }
+            if (snapBitmap != null) {
+                setImageBitmap(snapBitmap)
             }
             clipToOutline = true
         }
@@ -365,6 +725,10 @@ internal object GmailNavigation {
             setBackgroundColor(Color.BLACK)
             alpha = 0f
         }
+        backdropContainer.addView(
+            backdropBgView,
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        )
         backdropContainer.addView(
             backdropImage,
             FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
@@ -379,28 +743,34 @@ internal object GmailNavigation {
             FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         )
 
-        // Status bar icons light over the dark iOS sheet header backdrop
         runCatching {
             WindowCompat.getInsetsController(activity.window, decor).isAppearanceLightStatusBars = false
         }
 
-        // Attach grabber pill + rounded top sheet outline to content
         val isDark = (activity.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
         val grabberView = View(activity).apply {
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
-                this.cornerRadius = 3f * density
-                setColor(if (isDark) 0x66FFFFFF else 0x4D000000)
+                this.cornerRadius = 2.5f * density
+                setColor(if (isDark) 0x5CFFFFFF else 0x45000000)
             }
             elevation = 24f * density
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
 
-        val sb = statusBarHeight(activity)
-        val sheetTopOffset = sb + (18f * density).toInt()
+        // Top of the rounded sheet sits 14dp below status bar; 28dp top padding gives the grabber pill
+        // its own clean row ABOVE Gmail's Compose toolbar icons!
+        val sheetTopOffset = sb + (14f * density).toInt()
+        val extraHeaderPadding = (28f * density).toInt()
         val sheetBgColor = if (isDark) 0xFF1B1B1D.toInt() else Color.WHITE
         val sheetTarget: View = content
         sheetTarget.setBackgroundColor(sheetBgColor)
-        content.setPadding(content.paddingLeft, content.paddingTop + (18f * density).toInt(), content.paddingRight, content.paddingBottom)
+        content.setPadding(
+            content.paddingLeft,
+            content.paddingTop + extraHeaderPadding,
+            content.paddingRight,
+            content.paddingBottom
+        )
         sheetTarget.outlineProvider = object : ViewOutlineProvider() {
             override fun getOutline(view: View, outline: Outline) {
                 if (view.width > 0 && view.height > 0) {
@@ -419,30 +789,46 @@ internal object GmailNavigation {
 
         content.post {
             if (!activity.isDestroyed && grabberView.parent == null) {
+                // Note: FrameLayout (`android.R.id.content`) applies its `paddingTop` (`extraHeaderPadding`)
+                // to child layout positions, so `topMargin = sb + 22dp - extraHeaderPadding` places the
+                // grabber pill precisely 8dp below `sheetTopOffset` and cleanly above the toolbar row!
+                val desiredTopInContent = sheetTopOffset + (8f * density).toInt() - content.paddingTop
                 content.addView(
                     grabberView,
-                    FrameLayout.LayoutParams((38f * density).toInt(), (4.5f * density).toInt(), Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
-                        topMargin = (7f * density).toInt()
+                    FrameLayout.LayoutParams(
+                        (36f * density).toInt(),
+                        (4.5f * density).toInt(),
+                        Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                    ).apply {
+                        topMargin = desiredTopInContent
                     }
                 )
             }
         }
 
         val state = ComposeSheetState(
+            backdropBgView = backdropBgView,
             backdropImage = backdropImage,
+            hasBackdrop = hasBackdrop,
             scrimView = scrimView,
             sheetTarget = sheetTarget,
-            screenHeight = screenHeight
+            screenHeight = screenHeight,
+            statusBarHeight = sb,
+            sheetTopOffset = sheetTopOffset,
+            isProxiedSameTask = isProxiedSameTask
         )
+        backdropImage.outlineProvider = object : ViewOutlineProvider() {
+            override fun getOutline(view: View, outline: Outline) {
+                if (view.width > 0 && view.height > 0) {
+                    outline.setRoundRect(0, 0, view.width, view.height, state.backdropCornerRadius)
+                }
+            }
+        }
         composeSheets[activity] = state
 
-        // Install iOS interactive pull-down-to-dismiss gesture on the top header zone
-        installSheetPullDownGesture(activity, content, state, density)
-
-        // Animate entrance from bottom -> 0f with iOS sheet curve
         sheetTarget.translationY = screenHeight.toFloat()
         backdropImage.pivotX = metrics.widthPixels / 2f
-        backdropImage.pivotY = sb * 0.5f
+        backdropImage.pivotY = 0f
 
         val enterAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
             duration = 340L
@@ -460,109 +846,19 @@ internal object GmailNavigation {
     private fun applySheetProgress(state: ComposeSheetState, progress: Float, density: Float) {
         val p = progress.coerceIn(0f, 1f)
         state.sheetTarget.translationY = (1f - p) * state.screenHeight
-        val scale = 1f - 0.085f * p
-        state.backdropImage.scaleX = scale
-        state.backdropImage.scaleY = scale
-        state.backdropImage.translationY = (6f * density) * p
-        state.scrimView.alpha = 0.42f * p
-    }
-
-    private fun installSheetPullDownGesture(
-        activity: Activity,
-        content: ViewGroup,
-        state: ComposeSheetState,
-        density: Float
-    ) {
-        val touchSlop = ViewConfiguration.get(activity).scaledTouchSlop
-        val dragZoneHeight = { statusBarHeight(activity) + (68f * density).toInt() }
-        var dragging = false
-        var downY = 0f
-        var downX = 0f
-        var velocityTracker: VelocityTracker? = null
-
-        val touchOverlay = object : FrameLayout(activity) {
-            override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
-                return false
-            }
+        if (state.hasBackdrop) {
+            state.backdropBgView.alpha = (p * 3.2f).coerceIn(0f, 1f)
+            val scale = 1f - 0.075f * p
+            state.backdropImage.scaleX = scale
+            state.backdropImage.scaleY = scale
+            state.backdropImage.translationY = (state.statusBarHeight * 0.22f + 4f * density) * p
+            state.backdropCornerRadius = (22f * density) * p
+            state.backdropImage.invalidateOutline()
+            state.scrimView.alpha = 0.36f * p
+        } else {
+            state.backdropBgView.alpha = 0f
+            state.scrimView.alpha = 0.48f * p
         }
-        // Intercept on decorView via a lightweight touch wrapper on content's parent if possible,
-        // or attach a drag handle strip at the top of content (grabber zone) so Toolbar buttons still work!
-        val dragStrip = View(activity).apply {
-            setBackgroundColor(Color.TRANSPARENT)
-            elevation = 25f * density
-            setOnTouchListener { _, event ->
-                if (state.isDismissing) return@setOnTouchListener true
-                when (event.actionMasked) {
-                    MotionEvent.ACTION_DOWN -> {
-                        downY = event.rawY
-                        downX = event.rawX
-                        dragging = false
-                        velocityTracker?.recycle()
-                        velocityTracker = VelocityTracker.obtain().also { it.addMovement(event) }
-                        true
-                    }
-                    MotionEvent.ACTION_MOVE -> {
-                        velocityTracker?.addMovement(event)
-                        val dy = event.rawY - downY
-                        val dx = event.rawX - downX
-                        if (!dragging && dy > touchSlop && dy > kotlin.math.abs(dx)) {
-                            dragging = true
-                            state.activeAnimator?.cancel()
-                            hideKeyboard(activity)
-                        }
-                        if (dragging) {
-                            val clampedDy = dy.coerceAtLeast(0f)
-                            val openFraction = (1f - clampedDy / state.screenHeight).coerceIn(0f, 1f)
-                            applySheetProgress(state, openFraction, density)
-                        }
-                        true
-                    }
-                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                        velocityTracker?.addMovement(event)
-                        velocityTracker?.computeCurrentVelocity(1000)
-                        val vy = velocityTracker?.yVelocity ?: 0f
-                        velocityTracker?.recycle()
-                        velocityTracker = null
-                        if (dragging) {
-                            dragging = false
-                            val currentTranslation = state.sheetTarget.translationY
-                            if (currentTranslation > 130f * density || vy > 850f * density) {
-                                animateDismissComposeSheet(activity, state)
-                            } else {
-                                val startProgress = (1f - currentTranslation / state.screenHeight).coerceIn(0f, 1f)
-                                ValueAnimator.ofFloat(startProgress, 1f).apply {
-                                    duration = 260L
-                                    interpolator = iosSheetInterpolator
-                                    addUpdateListener { a ->
-                                        applySheetProgress(state, a.animatedValue as Float, density)
-                                    }
-                                    state.activeAnimator = this
-                                    start()
-                                }
-                            }
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                    else -> false
-                }
-            }
-        }
-        content.post {
-            if (!activity.isDestroyed && dragStrip.parent == null) {
-                val sb = statusBarHeight(activity)
-                // Center 55% width at the top of the sheet so left Close (X/arrow) and right Send/Menu buttons remain 100% clickable!
-                val stripWidth = (activity.resources.displayMetrics.widthPixels * 0.52f).toInt()
-                content.addView(
-                    dragStrip,
-                    FrameLayout.LayoutParams(stripWidth, dragZoneHeight() - sb / 2, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
-                        topMargin = sb / 2
-                    }
-                )
-            }
-        }
-        touchOverlay.visibility = View.GONE
     }
 
     private fun hideKeyboard(activity: Activity) {
@@ -600,22 +896,31 @@ internal object GmailNavigation {
     private fun completeRealFinish(activity: Activity, state: ComposeSheetState) {
         state.allowRealFinish = true
         composeSheets.remove(activity)
-        applyZeroWindowTransition(activity)
-        runCatching {
-            activity.finishAndRemoveTask()
-        }.onFailure {
-            runCatching { activity.finish() }
+        if (activeComposeActivity?.get() === activity) {
+            activeComposeActivity = null
         }
         applyZeroWindowTransition(activity)
+        // CRITICAL: When Compose runs inside MailActivityGmail's single shared Task (!isTaskRoot),
+        // call finish() ONLY so we pop Compose off the backstack without removing MailActivityGmail's Task!
+        if (state.isProxiedSameTask || !activity.isTaskRoot) {
+            runCatching { activity.finish() }
+        } else {
+            runCatching { activity.finishAndRemoveTask() }
+                .onFailure { runCatching { activity.finish() } }
+        }
+        applyZeroWindowTransition(activity)
+        launchingHostActivity?.get()?.let(::applyZeroWindowTransition)
     }
 
     fun bindActivity(activity: Activity) {
         if (!isComposeActivity(activity)) {
             currentActivity = WeakReference(activity)
+            cleanupSeparateComposeTasks(activity)
         }
         fixMeetTopBar(activity)
     }
 
+    @Suppress("DEPRECATION")
     fun fixMeetTopBar(activity: Activity) {
         if (!activity.javaClass.name.contains("HomeActivity")) return
         try {
@@ -639,7 +944,7 @@ internal object GmailNavigation {
             val tbId = activity.resources.getIdentifier("home_toolbar", "id", PACKAGE)
             if (tbId != 0) {
                 activity.findViewById<View>(tbId)?.let { tb ->
-                    if (tb.background == null || (tb.background as? android.graphics.drawable.ColorDrawable)?.color != topColor) {
+                    if (tb.background == null || (tb.background as? ColorDrawable)?.color != topColor) {
                         tb.setBackgroundColor(topColor)
                     }
                 }
@@ -648,7 +953,7 @@ internal object GmailNavigation {
             val placeholderId = activity.resources.getIdentifier("hub_toolbar_fragment_placeholder", "id", PACKAGE)
             if (placeholderId != 0) {
                 activity.findViewById<View>(placeholderId)?.let { ph ->
-                    if (ph.background == null || (ph.background as? android.graphics.drawable.ColorDrawable)?.color != topColor) {
+                    if (ph.background == null || (ph.background as? ColorDrawable)?.color != topColor) {
                         ph.setBackgroundColor(topColor)
                     }
                 }
@@ -716,7 +1021,7 @@ internal object GmailNavigation {
         val isMeetActivity = isMeet ||
             (act?.javaClass?.name?.contains("HomeActivity") == true) ||
             content.context.javaClass.name.contains("HomeActivity") ||
-            (content.context as? android.content.ContextWrapper)?.baseContext?.javaClass?.name?.contains("HomeActivity") == true
+            (content.context as? ContextWrapper)?.baseContext?.javaClass?.name?.contains("HomeActivity") == true
 
         val hubId = content.resources.getIdentifier("hub_tabs_nav_container", "id", PACKAGE)
         val container = (if (hubId != 0) content.findViewById<ViewGroup>(hubId) else null)
