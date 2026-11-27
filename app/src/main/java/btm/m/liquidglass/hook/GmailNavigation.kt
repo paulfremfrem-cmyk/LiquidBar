@@ -193,15 +193,18 @@ internal object GmailNavigation {
                     if (isComposeActivity(act) && act != null) {
                         applyZeroWindowTransition(act)
                         runCatching {
+                            act.setTranslucent(true)
                             act.window.setWindowAnimations(0)
-                            act.window.setBackgroundDrawableResource(android.R.color.black)
+                            act.window.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
                         }
                     }
                     val result = chain.proceed()
                     if (isComposeActivity(act) && act != null) {
                         applyZeroWindowTransition(act)
+                        runCatching { act.setTranslucent(true) }
                         ImmersiveNavigationHooks.activate(act)
                         setupIosComposeSheet(act)
+                        registerIosBackCallback(act)
                     }
                     result
                 }
@@ -275,6 +278,24 @@ internal object GmailNavigation {
         }
     }
 
+    private fun registerIosBackCallback(activity: Activity) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        runCatching {
+            val callback = android.window.OnBackInvokedCallback {
+                val state = composeSheets[activity]
+                if (state != null && !state.allowRealFinish) {
+                    if (!state.isDismissing) animateDismissComposeSheet(activity, state)
+                } else {
+                    activity.finish()
+                }
+            }
+            activity.onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                1000000, // PRIORITY_OVERLAY
+                callback
+            )
+        }
+    }
+
     private fun statusBarHeight(activity: Activity): Int {
         val insets = activity.window?.decorView?.rootWindowInsets
         if (insets != null) {
@@ -299,7 +320,7 @@ internal object GmailNavigation {
         val screenHeight = metrics.heightPixels.takeIf { it > 0 } ?: 2400
         val cornerRadius = 26f * density
 
-        decor.setBackgroundColor(Color.BLACK)
+        decor.setBackgroundColor(Color.TRANSPARENT)
         content.setBackgroundColor(Color.TRANSPARENT)
         var parentView = content.parent as? ViewGroup
         while (parentView != null && parentView !== decor) {
@@ -309,7 +330,7 @@ internal object GmailNavigation {
 
         // Layer 0: iOS parent window backdrop + dim scrim inside decorView
         val backdropContainer = FrameLayout(activity).apply {
-            setBackgroundColor(Color.BLACK)
+            setBackgroundColor(Color.TRANSPARENT)
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
         }
         val backdropImage = ImageView(activity).apply {
@@ -563,16 +584,6 @@ internal object GmailNavigation {
     private fun completeRealFinish(activity: Activity, state: ComposeSheetState) {
         state.allowRealFinish = true
         composeSheets.remove(activity)
-        val host = launchingHostActivity?.get()
-        if (host != null && !host.isDestroyed && !host.isFinishing) {
-            runCatching {
-                val reopen = Intent(host, host.javaClass).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or Intent.FLAG_ACTIVITY_NO_ANIMATION)
-                }
-                val zeroOpts = ActivityOptions.makeCustomAnimation(activity, 0, 0).toBundle()
-                activity.startActivity(reopen, zeroOpts)
-            }
-        }
         applyZeroWindowTransition(activity)
         runCatching {
             activity.finishAndRemoveTask()
