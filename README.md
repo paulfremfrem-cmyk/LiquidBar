@@ -23,27 +23,28 @@ Unlike bloated system modification suites, **LiquidBar** focuses exclusively on 
 ## Features
 
 - **Dual Navigation Styles**:
-  - **HyperOS Floating Capsule**: Minimalist, elevated floating pill with smooth touch feedback and theme adaptation.
+  - **HyperOS Floating Capsule**: Minimalist, elevated floating pill with smooth touch feedback, dynamic Material 3 Monet system palette adaptation, and automatic light/dark mode transitions.
   - **iOS Liquid Glass**: Realistic frosted glass effect with real-time backdrop blur, specular refraction, and fluid interaction physics.
 - **Supported Applications**:
-  - **WhatsApp**: Replaces the native navigation bar with an interactive capsule or frosted glass bar for Chats, Updates, Communities, and Calls.
-  - **Google Play Store**: Replaces standard tabs with a modern floating capsule bar.
-  - **Gmail**: Complete navigation overhaul including **Mail**, floating **Compose**, and **Meet** tabs. Features zero-latency instant transitions and seamless unified dark and light headers between activities.
+  - **WhatsApp**: Replaces the native navigation bar with an interactive capsule or frosted glass bar for Chats, Updates, Communities, and Calls, featuring instant Frame-0 cold-boot rendering, transparent system navigation bar integration, and automatic floating action button clearance.
+  - **Google Play Store**: Replaces standard tabs with a Material 3 Monet-tinted floating capsule bar while extending scrollable store content full-bleed to the bottom edge across Play Store updates.
+  - **Gmail**: Complete navigation overhaul including **Mail**, **Compose**, and **Meet** tabs with dynamic Material 3 Monet system colors, single-window iOS-style modal Compose sheet (receding rounded inbox card, pull-down-to-dismiss header gesture, smooth back dismissal), and persistent Compose slider tracking.
 - **Per-App Customization**:
+  - Native HyperOS MIUIX configuration interface with standalone package identity.
   - Switch styles independently for each app.
-  - Accent color picker with dynamic Monet tinting or custom hex colors.
+  - Dynamic system Monet palette adaptation or custom accent colors.
   - Configurable blur radius and material intensity.
   - Display modes: Icons & Text, Icons only, or Text only.
 - **Ultra-Safe and Lightweight**:
   - Isolated application scope (no hooks on `system_server`, `com.android.systemui`, or launcher).
-  - Fast, modular compilation with clean Kotlin view hooks.
+  - Direct-Boot safe initialization and fast modular Kotlin view hooks.
 
 ---
 
 ## Installation and Usage
 
 1. **Prerequisites**:
-   - Android 14 / Android 15 (HyperOS, AOSP, OneUI, Pixel OS, etc.)
+   - Android 14 / Android 15 / Android 16 (HyperOS, AOSP, OneUI, Pixel OS, etc.)
    - Root access via Magisk, KernelSU, or APatch.
    - LSPosed (Zygisk or modern fork) installed and active.
 
@@ -51,7 +52,7 @@ Unlike bloated system modification suites, **LiquidBar** focuses exclusively on 
    - Download the latest APK release from the [Releases](https://github.com/paulfremfrem-cmyk/LiquidBar/releases) page.
    - Install the APK on your device:
      ```bash
-     adb install -r LiquidBar-v1.0.0.apk
+     adb install -r LiquidBar-v1.1.0.apk
      ```
    - Open **LSPosed**, enable the **LiquidBar** module, and ensure your target apps (WhatsApp, Play Store, Gmail) are checked in the module scope.
    - Launch **LiquidBar** from your app drawer to pick your preferred styles and colors!
